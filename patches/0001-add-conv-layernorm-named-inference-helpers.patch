@@ -1,0 +1,205 @@
+--- a/aten/src/ATen/NamedTensorUtils.h
++++ b/aten/src/ATen/NamedTensorUtils.h
+@@ -5,6 +5,7 @@
+ 
+ #include <ATen/core/DimVector.h>
+ #include <ATen/core/Tensor.h>
++#include <functional>
+ 
+ namespace at {
+ 
+@@ -143,6 +144,21 @@
+     const Tensor& self,
+     const Tensor& other);
+ 
++TORCH_API std::vector<Dimname> compute_conv_outnames(
++    const Tensor& input,
++    const Tensor& weight,
++    bool transposed = false);
++
++
++// LayerNorm operations name inference
++TORCH_API std::vector<Dimname> compute_layer_norm_outnames(
++    const Tensor& input);
++
++TORCH_API std::vector<Dimname> compute_layer_norm_stats_outnames(
++    const Tensor& input,
++    IntArrayRef normalized_shape);
++
++
+ TORCH_API std::vector<Dimname> compute_squeeze_outnames(const Tensor& tensor);
+ TORCH_API std::vector<Dimname> compute_squeeze_outnames(
+     const Tensor& tensor,
+@@ -167,14 +183,14 @@
+ 
+ TORCH_API void propagate_names(TensorImpl* result, /*const */ TensorImpl* src);
+ 
+-inline void propagate_names(
++TORCH_API inline void propagate_names(
+     const TensorBase& result,
+     DimnameList names,
+     bool validate_names = false) {
+   propagate_names(result.unsafeGetTensorImpl(), names, validate_names);
+ }
+ 
+-inline void propagate_names_if_nonempty(
++TORCH_API inline void propagate_names_if_nonempty(
+     const TensorBase& result,
+     DimnameList names,
+     bool validate_names = false) {
+@@ -182,7 +198,9 @@
+       result.unsafeGetTensorImpl(), names, validate_names);
+ }
+ 
+-inline void propagate_names(const TensorBase& result, const TensorBase& src) {
++TORCH_API inline void propagate_names(
++    const TensorBase& result,
++    const TensorBase& src) {
+   propagate_names(result.unsafeGetTensorImpl(), src.unsafeGetTensorImpl());
+ }
+ 
+--- a/aten/src/ATen/NamedTensorUtils.cpp
++++ b/aten/src/ATen/NamedTensorUtils.cpp
+@@ -8,14 +8,12 @@
+ 
+ namespace at {
+ 
+-#ifndef STRIP_ERROR_MESSAGES
+ // Returns "Tensor['N', 'C', 'H', 'W']" for a tensor with names ('N', 'C', 'H', 'W').
+ static std::string toDimnameRepr(const Tensor& tensor) {
+   std::ostringstream os;
+   os << "Tensor" << tensor.names();
+   return os.str();
+ }
+-#endif
+ 
+ int64_t dimname_to_position(const Tensor& tensor, Dimname dim) {
+   TORCH_CHECK(dim.type() != NameType::WILDCARD,
+@@ -40,7 +38,7 @@
+   return result;
+ }
+ 
+-[[noreturn]] static void report_positional_error(
++static void report_positional_error(
+     const Dimname& name,
+     const Dimname& other_name,
+     DimnameList names,
+@@ -179,7 +177,7 @@
+     return;
+   }
+   const auto src_names = src.names();
+-  const auto result_dim = result.dim();
++  const auto result_dim = static_cast<int64_t>(result.dim());
+   const auto src_dim = static_cast<int64_t>(src_names.size());
+   const auto excluded_dim = static_cast<int64_t>(excluded_idxs.size());
+   TORCH_INTERNAL_ASSERT(src_dim - excluded_dim == result_dim);
+@@ -302,6 +300,96 @@
+   return static_cast<int64_t>(names.size() - 2);
+ }
+ 
++
++std::vector<Dimname> compute_conv_outnames(
++    const Tensor& input,
++    const Tensor& weight,
++    bool transposed) {
++  if (!input.has_names() && !weight.has_names()) {
++    return {};
++  }
++  
++  auto input_names = input.names();
++  auto weight_names = weight.names();
++  
++  if (input.dim() >= 3 && weight.dim() >= 3) {
++    std::vector<Dimname> output_names;
++    
++    // The batch dimension always comes from the input.
++    output_names.push_back(input_names[0]);
++    
++    if (transposed) {
++      // Transposed convolution: output channels = weight[1] * groups.
++      // Weight layout: [C_in, C_out/groups, kernel_dims...].
++      if (weight.has_names() && weight.dim() > 1 && !weight_names[1].isWildcard()) {
++        output_names.push_back(weight_names[1]);
++      } else {
++        output_names.push_back(Dimname::wildcard());
++      }
++    } else {
++      // Regular convolution: output channels = weight[0].
++      // Weight layout: [C_out, C_in/groups, kernel_dims...].
++      if (weight.has_names() && weight.dim() > 0 && !weight_names[0].isWildcard()) {
++        output_names.push_back(weight_names[0]);
++      } else {
++        output_names.push_back(Dimname::wildcard());
++      }
++    }
++    
++    // Spatial dimensions keep the input spatial dimension names.
++    for (int64_t i = 2; i < input.dim(); ++i) {
++      if (i < static_cast<int64_t>(input_names.size())) {
++        output_names.push_back(input_names[i]);
++      } else {
++        output_names.push_back(Dimname::wildcard());
++      }
++    }
++    
++    return output_names;
++  }
++  
++  // Other cases do not support named tensor propagation.
++  return {};
++}
++
++
++std::vector<Dimname> compute_layer_norm_outnames(
++    const Tensor& input) {
++  if (!input.has_names()) {
++    return {};
++  }
++  // LayerNorm output has the same shape as input, so keep input names.
++  return input.names().vec();
++}
++
++std::vector<Dimname> compute_layer_norm_stats_outnames(
++    const Tensor& input,
++    IntArrayRef normalized_shape) {
++  if (!input.has_names()) {
++    return {};
++  }
++  
++  auto input_names = input.names();
++  auto input_dim = input.dim();
++  auto normalized_ndim = static_cast<int64_t>(normalized_shape.size());
++  auto axis = input_dim - normalized_ndim;  // Axis where normalization starts.
++  
++  std::vector<Dimname> stats_names;
++  
++  // Keep names for batch dimensions.
++  for (int64_t i = 0; i < axis; ++i) {
++    stats_names.push_back(input_names[i]);
++  }
++  
++  // Normalized dimensions become wildcards because they are reduced to size 1.
++  for (int64_t i = axis; i < input_dim; ++i) {
++    stats_names.push_back(Dimname::wildcard());
++  }
++  
++  return stats_names;
++}
++
++
+ static std::vector<Dimname> compute_matmul_outnames(
+     DimnameList self_names,
+     DimnameList other_names) {
+@@ -391,8 +479,10 @@
+     return;
+   }
+   std::vector<Dimname> outnames(result_dim, Dimname::wildcard());
+-  auto const names = self.names();
+-  std::copy( names.begin(), names.end(), outnames.begin() + result_dim - self.dim());
++  std::copy(
++      self.opt_names()->begin(),
++      self.opt_names()->end(),
++      outnames.begin() + result_dim - self.dim());
+   propagate_names(result, outnames);
+ }
+ 
